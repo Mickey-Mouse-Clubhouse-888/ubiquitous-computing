@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <time.h>
 #include <pthread.h>
+#include <semaphore.h>
 
 /* =========================================================================
  * Real-Time Task Priorities (Proposal Section 1.4 & 2.1 - SCHED_FIFO)
@@ -87,17 +88,31 @@ typedef struct {
 extern irrigation_state_t g_state;
 extern pthread_mutex_t    g_state_mutex;
 extern pthread_cond_t     g_anomaly_cond;
+extern int                g_pulse_chid;
+extern int                g_pulse_coid;
+extern struct timespec    g_pulse_trigger_ts;
+extern anomaly_reason_t   g_pulse_reason;
+extern double             g_pulse_moisture;
+extern double             g_pulse_tank;
+extern sem_t              g_med_trigger_sem;
 extern volatile bool      g_running;
 extern bool               g_fixed_mode;
 
-/* Timing helpers */
+#define PULSE_CODE_ANOMALY  (_PULSE_CODE_MINAVAIL + 1)
+#define PULSE_CODE_SHUTDOWN (_PULSE_CODE_MINAVAIL + 2)
+
+/* Timing & CPU affinity helpers */
 double timespec_diff_ms(const struct timespec *start, const struct timespec *end);
 void   burn_cpu_ms(double ms);
+void   burn_thread_cpu_ms(double ms);
+void   pin_thread_cpu0(void);
 const char *anomaly_reason_str(anomaly_reason_t reason);
 
 /* Member 2 Public API (implemented in member2_actuator.c) */
 int   member2_init_sync(bool enable_prio_inherit);
 void  member2_destroy_sync(void);
+void  member2_lock_state(void);
+void  member2_unlock_state(void);
 void *actuator_ctrl_thread(void *arg);
 void *safety_watchdog_thread(void *arg);
 void  member2_print_wcet_report(void);

@@ -26,7 +26,6 @@
 #include <sys/netmgr.h>
 
 #define BROKER_ATTACH_NAME  "smart_irrigation_broker"
-#define PULSE_CODE_ANOMALY  (_PULSE_CODE_MINAVAIL + 1)
 #define SESSION_TOKEN_VALID 0xA55A1234U
 
 typedef struct {
@@ -39,9 +38,6 @@ typedef struct {
     bool pump_state;
     uint32_t crc32;
 } broker_msg_t;
-
-static int g_chid = -1;
-static int g_coid = -1;
 
 /* Simple CRC-32 checksum over message payload */
 static uint32_t compute_crc32(const broker_msg_t *msg) {
@@ -57,6 +53,8 @@ static uint32_t compute_crc32(const broker_msg_t *msg) {
     return ~crc;
 }
 
+static long g_num_med_workers = 1;
+
 /* Medium-Priority Interference Thread (runs in BOTH Baseline and Fixed modes
  * so Fixed mode genuinely proves PTHREAD_PRIO_INHERIT prevents preemption). */
 static void *medium_interference_thread(void *arg) {
@@ -64,13 +62,15 @@ static void *medium_interference_thread(void *arg) {
     struct sched_param sp = { .sched_priority = PRIO_MED_INTERFERENCE };
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
 
-    struct timespec sleep_ts = { .tv_sec = 0, .tv_nsec = 35000000L }; /* 35 ms */
     while (g_running) {
-        nanosleep(&sleep_ts, NULL);
+        if (sem_wait(&g_med_trigger_sem) != 0) {
+            continue;
+        }
         if (!g_running) break;
-        /* Preempts low-priority tau_5 (prio 16) in Baseline mode while it holds g_state_mutex;
-         * in Fixed mode, PTHREAD_PRIO_INHERIT boosts tau_5 above prio 20 automatically. */
-        burn_cpu_ms(14.0);
+        /* Occupies CPU at Prio 20 while low-priority tau_5 (Prio 16) holds the state lock.
+         * In Baseline (sem_t), tau_5 stays at Prio 16 and blocks tau_1 > 10 ms.
+         * In Fixed (PTHREAD_PRIO_INHERIT), QNX boosts tau_5 to Prio 28 so it preempts this thread. */
+        burn_thread_cpu_ms(14.0);
     }
     return NULL;
 }
@@ -78,6 +78,7 @@ static void *medium_interference_thread(void *arg) {
 /* Member 1 — Task tau_3: Periodic Edge Sensor Sampler Thread (T3 = 20 ms, Prio 24) */
 static void *sensor_sampler_thread(void *arg) {
     (void)arg;
+    pin_thread_cpu0();
     struct sched_param sp = { .sched_priority = PRIO_SENSOR_SAMPLER };
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
 
@@ -110,7 +111,17 @@ static void *sensor_sampler_thread(void *arg) {
         struct timespec now_ts;
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
 
-        pthread_mutex_lock(&g_state_mutex);
+        /* Fire emergency QNX Pulse BEFORE locking g_state_mutex so tau_1 (Prio 28)
+         * wakes immediately and contends for g_state_mutex if tau_5 (Prio 16) holds it. */
+        if (reason != ANOMALY_NONE && g_pulse_coid != -1) {
+            g_pulse_trigger_ts = now_ts;
+            g_pulse_reason     = reason;
+            g_pulse_moisture   = raw_moisture;
+            g_pulse_tank       = raw_tank;
+            MsgSendPulse(g_pulse_coid, PRIO_ACTUATOR_CTRL, PULSE_CODE_ANOMALY, (int)seq);
+        }
+
+        member2_lock_state();
         g_state.soil_moisture = raw_moisture;
         g_state.temperature   = 28.5 + (seq % 5) * 0.3;
         g_state.humidity      = 65.0 - (seq % 4) * 1.2;
@@ -123,17 +134,13 @@ static void *sensor_sampler_thread(void *arg) {
             g_state.anomaly_detected = true;
             g_state.anomaly_reason   = reason;
             g_state.trigger_ts       = now_ts;
-            pthread_cond_signal(&g_anomaly_cond);
-            if (g_coid != -1) {
-                MsgSendPulse(g_coid, PRIO_ACTUATOR_CTRL, PULSE_CODE_ANOMALY, (int)seq);
-            }
         }
 
         double cur_m = g_state.soil_moisture;
         double cur_t = g_state.temperature;
         double cur_h = g_state.humidity;
         bool   cur_p = g_state.pump_active;
-        pthread_mutex_unlock(&g_state_mutex);
+        member2_unlock_state();
 
         /* Forward telemetry to Member 3 IPC Security Broker if running */
         if (broker_coid != -1) {
@@ -163,18 +170,22 @@ static void *context_filter_ml_thread(void *arg) {
     struct sched_param sp = { .sched_priority = PRIO_CONTEXT_FILTER };
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
 
-    struct timespec sleep_ts = { .tv_sec = 0, .tv_nsec = 15000000L }; /* 15 ms */
+    struct timespec sleep_ts = { .tv_sec = 0, .tv_nsec = 15000000L }; /* 15 ms: locks right before tau_3's 20 ms wakeup */
     while (g_running) {
         nanosleep(&sleep_ts, NULL);
         if (!g_running) break;
 
-        pthread_mutex_lock(&g_state_mutex);
-        /* Simulate moving-average & regression setpoint computation while holding mutex */
-        burn_cpu_ms(3.5);
+        member2_lock_state();
+        /* Wake all medium-priority interference threads right as tau_5 enters its critical section */
+        for (long i = 0; i < g_num_med_workers; i++) {
+            sem_post(&g_med_trigger_sem);
+        }
+        /* Simulate moving-average & regression setpoint computation while holding lock */
+        burn_thread_cpu_ms(3.5);
         if (!g_state.safety_lockout && !g_state.anomaly_detected) {
             g_state.pump_active = (g_state.soil_moisture < MOISTURE_LOW_THRESH);
         }
-        pthread_mutex_unlock(&g_state_mutex);
+        member2_unlock_state();
     }
     return NULL;
 }
@@ -194,31 +205,42 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
-    g_chid = ChannelCreate(0);
-    if (g_chid != -1) {
-        g_coid = ConnectAttach(ND_LOCAL_NODE, 0, g_chid, _NTO_SIDE_CHANNEL, 0);
-    }
+    /* Spawn one medium-priority interference thread per online CPU core (up to 4)
+     * so Priority Inversion occurs reliably even on multi-core QEMU targets. */
+    long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpus < 1) ncpus = 1;
+    if (ncpus > 4) ncpus = 4;
+    g_num_med_workers = ncpus;
 
-    pthread_t th_act, th_wd, th_med, th_sens, th_ctx;
-    pthread_create(&th_act,  NULL, actuator_ctrl_thread,       NULL); /* Member 2 (tau_1) */
-    pthread_create(&th_wd,   NULL, safety_watchdog_thread,     NULL); /* Member 2 (tau_2) */
-    pthread_create(&th_med,  NULL, medium_interference_thread, NULL); /* Priority inversion stress */
-    pthread_create(&th_sens, NULL, sensor_sampler_thread,      NULL); /* Member 1 (tau_3) */
-    pthread_create(&th_ctx,  NULL, context_filter_ml_thread,   NULL); /* Member 1 (tau_5) */
+    pthread_t th_act, th_wd, th_sens, th_ctx;
+    pthread_t th_med[4];
+    pthread_create(&th_act,  NULL, actuator_ctrl_thread,     NULL); /* Member 2 (tau_1) */
+    pthread_create(&th_wd,   NULL, safety_watchdog_thread,   NULL); /* Member 2 (tau_2) */
+    for (long i = 0; i < ncpus; i++) {
+        pthread_create(&th_med[i], NULL, medium_interference_thread, NULL);
+    }
+    pthread_create(&th_sens, NULL, sensor_sampler_thread,    NULL); /* Member 1 (tau_3) */
+    pthread_create(&th_ctx,  NULL, context_filter_ml_thread, NULL); /* Member 1 (tau_5) */
 
     pthread_join(th_act, NULL);
     g_running = false;
+    if (g_pulse_coid != -1) {
+        MsgSendPulse(g_pulse_coid, PRIO_ACTUATOR_CTRL, PULSE_CODE_SHUTDOWN, 0);
+    }
+    for (long i = 0; i < ncpus * 2; i++) {
+        sem_post(&g_med_trigger_sem);
+    }
     pthread_cond_broadcast(&g_anomaly_cond);
 
     pthread_join(th_wd,   NULL);
-    pthread_join(th_med,  NULL);
+    for (long i = 0; i < ncpus; i++) {
+        pthread_join(th_med[i], NULL);
+    }
     pthread_join(th_sens, NULL);
     pthread_join(th_ctx,  NULL);
 
     member2_print_wcet_report();
 
-    if (g_coid != -1) ConnectDetach(g_coid);
-    if (g_chid != -1) ChannelDestroy(g_chid);
     member2_destroy_sync();
 
     printf("=== Edge Control Node Completed ===\n");

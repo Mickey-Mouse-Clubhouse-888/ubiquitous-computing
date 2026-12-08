@@ -58,10 +58,11 @@ $(OUTPUT_DIR)/%.o: %.c
 	$(CC) -c $(DEPS) -o $@ $(INCLUDES) $(CCFLAGS_all) $(CCFLAGS) $<
 
 #Linking rule
-$(TARGET):$(OBJS) ../actuator_ctrl/build/$(CONFIG_NAME)/libmember2.a
+$(TARGET):$(OBJS) FORCE
 	$(LD) -o $(TARGET) $(LDFLAGS_all) $(LDFLAGS) $(OBJS) $(LIBS_all) $(LIBS)
 
-../actuator_ctrl/build/$(CONFIG_NAME)/libmember2.a:
+.PHONY: FORCE
+FORCE:
 	$(MAKE) -C ../actuator_ctrl PLATFORM=$(PLATFORM) BUILD_PROFILE=$(BUILD_PROFILE) all
 
 #Rules section for default compilation and linking

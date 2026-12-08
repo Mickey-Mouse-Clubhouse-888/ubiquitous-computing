@@ -35,7 +35,15 @@
  * ========================================================================= */
 irrigation_state_t g_state;
 pthread_mutex_t    g_state_mutex;
+static sem_t       g_state_sem; /* Baseline binary semaphore (no ownership -> no Priority Inheritance) */
 pthread_cond_t     g_anomaly_cond;
+int                g_pulse_chid = -1;
+int                g_pulse_coid = -1;
+struct timespec    g_pulse_trigger_ts;
+anomaly_reason_t   g_pulse_reason = ANOMALY_NONE;
+double             g_pulse_moisture = 0.0;
+double             g_pulse_tank = 0.0;
+sem_t              g_med_trigger_sem;
 volatile bool      g_running    = true;
 bool               g_fixed_mode = false;
 
@@ -52,12 +60,28 @@ double timespec_diff_ms(const struct timespec *start, const struct timespec *end
            (end->tv_nsec - start->tv_nsec) / 1e6;
 }
 
-/* Busy-wait helper to simulate deterministic CPU execution budget (WCET) */
+void pin_thread_cpu0(void) {
+    ThreadCtl(_NTO_TCTL_RUNMASK, (void *)0x1);
+}
+
+/* Busy-wait helper using wall clock */
 void burn_cpu_ms(double ms) {
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     while (1) {
         clock_gettime(CLOCK_MONOTONIC, &now);
+        if (timespec_diff_ms(&start, &now) >= ms) {
+            break;
+        }
+    }
+}
+
+/* Busy-wait helper using per-thread CPU time (does not advance while preempted) */
+void burn_thread_cpu_ms(double ms) {
+    struct timespec start, now;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &start);
+    while (1) {
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
         if (timespec_diff_ms(&start, &now) >= ms) {
             break;
         }
@@ -142,6 +166,16 @@ int member2_init_sync(bool enable_prio_inherit) {
         return -1;
     }
 
+    if (sem_init(&g_state_sem, 0, 1) != 0) {
+        pthread_mutex_destroy(&g_state_mutex);
+        return -1;
+    }
+    if (sem_init(&g_med_trigger_sem, 0, 0) != 0) {
+        sem_destroy(&g_state_sem);
+        pthread_mutex_destroy(&g_state_mutex);
+        return -1;
+    }
+
     pthread_condattr_t cattr;
     if (pthread_condattr_init(&cattr) != 0) {
         pthread_mutex_destroy(&g_state_mutex);
@@ -155,12 +189,55 @@ int member2_init_sync(bool enable_prio_inherit) {
         return -1;
     }
 
+    g_pulse_chid = ChannelCreate(0);
+    if (g_pulse_chid == -1) {
+        pthread_cond_destroy(&g_anomaly_cond);
+        pthread_mutex_destroy(&g_state_mutex);
+        return -1;
+    }
+    g_pulse_coid = ConnectAttach(0, 0, g_pulse_chid, _NTO_SIDE_CHANNEL, 0);
+    if (g_pulse_coid == -1) {
+        ChannelDestroy(g_pulse_chid);
+        g_pulse_chid = -1;
+        pthread_cond_destroy(&g_anomaly_cond);
+        pthread_mutex_destroy(&g_state_mutex);
+        return -1;
+    }
+
     return 0;
 }
 
 void member2_destroy_sync(void) {
+    if (g_pulse_coid != -1) {
+        ConnectDetach(g_pulse_coid);
+        g_pulse_coid = -1;
+    }
+    if (g_pulse_chid != -1) {
+        ChannelDestroy(g_pulse_chid);
+        g_pulse_chid = -1;
+    }
+    sem_destroy(&g_med_trigger_sem);
+    sem_destroy(&g_state_sem);
     pthread_cond_destroy(&g_anomaly_cond);
     pthread_mutex_destroy(&g_state_mutex);
+}
+
+/* Baseline uses binary semaphore (no ownership -> Priority Inversion on QNX);
+ * Fixed mode uses PTHREAD_PRIO_INHERIT mutex (kernel Priority Inheritance). */
+void member2_lock_state(void) {
+    if (g_fixed_mode) {
+        pthread_mutex_lock(&g_state_mutex);
+    } else {
+        sem_wait(&g_state_sem);
+    }
+}
+
+void member2_unlock_state(void) {
+    if (g_fixed_mode) {
+        pthread_mutex_unlock(&g_state_mutex);
+    } else {
+        sem_post(&g_state_sem);
+    }
 }
 
 /* =========================================================================
@@ -205,42 +282,39 @@ static void modulate_zone_valves_locked(void) {
  * ========================================================================= */
 void *actuator_ctrl_thread(void *arg) {
     (void)arg;
+    pin_thread_cpu0();
     struct sched_param sp = { .sched_priority = PRIO_ACTUATOR_CTRL };
     if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) {
         perror("[Member2][tau_1] pthread_setschedparam failed");
     }
 
     int cycles = 0;
+    struct _pulse pulse;
     while (g_running && cycles < ACTUATOR_TARGET_CYCLES) {
-        pthread_mutex_lock(&g_state_mutex);
-
-        while (!g_state.anomaly_detected && g_running) {
-            /* Periodic liveness wakeup (40 ms) so W1 can verify tau_1 heartbeat
-             * and A2 drip valves stay modulated between emergency anomalies. */
-            struct timespec wait_until;
-            clock_gettime(CLOCK_MONOTONIC, &wait_until);
-            add_ms_to_timespec(&wait_until, 40);
-
-            int wrc = pthread_cond_timedwait(&g_anomaly_cond, &g_state_mutex, &wait_until);
-            g_state.actuator_heartbeat++;
-
-            if (wrc == ETIMEDOUT && !g_state.anomaly_detected && g_running) {
-                modulate_zone_valves_locked();
-            }
+        /* Wait for asynchronous QNX Pulse (MsgSendPulse) from tau_3 (FR-2) */
+        int rcv = MsgReceivePulse(g_pulse_chid, &pulse, sizeof(pulse), NULL);
+        if (rcv == -1) {
+            continue;
         }
-
-        if (!g_running) {
-            pthread_mutex_unlock(&g_state_mutex);
+        if (pulse.code == PULSE_CODE_SHUTDOWN || !g_running) {
             break;
         }
+        if (pulse.code != PULSE_CODE_ANOMALY) {
+            continue;
+        }
 
-        /* Timestamp immediately after mutex acquisition to isolate blocking (B1) vs exec (C1) */
+        struct timespec trig_ts = g_pulse_trigger_ts;
+        anomaly_reason_t reason = g_pulse_reason;
+        double s1_moist         = g_pulse_moisture;
+        double s3_tank          = g_pulse_tank;
+
+        /* Acquire shared state lock — in Baseline mode (sem_t), if tau_5 (prio 16) holds
+         * the lock and medium_interference (prio 20) preempts tau_5, tau_1 experiences
+         * Unbounded Priority Inversion. In Fixed mode (PTHREAD_PRIO_INHERIT), QNX boosts tau_5. */
+        member2_lock_state();
+
         struct timespec exec_start_ts;
         clock_gettime(CLOCK_MONOTONIC, &exec_start_ts);
-        struct timespec trig_ts  = g_state.trigger_ts;
-        anomaly_reason_t reason  = g_state.anomaly_reason;
-        double s1_moist          = g_state.soil_moisture;
-        double s3_tank           = g_state.tank_level;
 
         /* Execute deterministic emergency cutoff on A1 (Pump) and A2 (Zone Valves) */
         burn_cpu_ms(1.2); /* Simulated hardware relay + solenoid valve cutoff (< C1 = 1.5 ms) */
@@ -254,7 +328,7 @@ void *actuator_ctrl_thread(void *arg) {
         struct timespec done_ts;
         clock_gettime(CLOCK_MONOTONIC, &done_ts);
 
-        pthread_mutex_unlock(&g_state_mutex);
+        member2_unlock_state();
 
         double block_ms = timespec_diff_ms(&trig_ts, &exec_start_ts);
         if (block_ms < 0.0) block_ms = 0.0;
@@ -292,6 +366,7 @@ void *actuator_ctrl_thread(void *arg) {
  * ========================================================================= */
 void *safety_watchdog_thread(void *arg) {
     (void)arg;
+    pin_thread_cpu0();
     struct sched_param sp = { .sched_priority = PRIO_SAFETY_WATCHDOG };
     if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) {
         perror("[Member2][tau_2] pthread_setschedparam failed");
@@ -304,6 +379,9 @@ void *safety_watchdog_thread(void *arg) {
 
     struct timespec next_release;
     clock_gettime(CLOCK_MONOTONIC, &next_release);
+    /* Stagger watchdog phase by 10 ms (half period) so tau_2 (20 ms) and tau_3 (20 ms)
+     * do not collide on the exact same millisecond boundary. */
+    add_ms_to_timespec(&next_release, 10);
 
     while (g_running) {
         add_ms_to_timespec(&next_release, (long)PERIOD_WATCHDOG_MS);
@@ -314,7 +392,7 @@ void *safety_watchdog_thread(void *arg) {
         struct timespec wd_start, wd_lock_ts, wd_end;
         clock_gettime(CLOCK_MONOTONIC, &wd_start);
 
-        pthread_mutex_lock(&g_state_mutex);
+        member2_lock_state();
         clock_gettime(CLOCK_MONOTONIC, &wd_lock_ts);
 
         uint32_t cur_sensor_hb   = g_state.sensor_heartbeat;
@@ -342,8 +420,8 @@ void *safety_watchdog_thread(void *arg) {
         if (sensor_stalls >= WATCHDOG_STALL_LIMIT) {
             trigger_fail_closed = true;
             stalled_task = "tau_3 (sensor_sampler)";
-        } else if (actuator_stalls >= (WATCHDOG_STALL_LIMIT * 2)) {
-            /* tau_1 liveness wakeup is 40 ms (2x T2), so allow 2x stall limit */
+        } else if (actuator_stalls >= (WATCHDOG_STALL_LIMIT * 3)) {
+            /* tau_1 wakes on 80 ms anomaly pulses (4x T2), so allow 9x T2 (180 ms) */
             trigger_fail_closed = true;
             stalled_task = "tau_1 (actuator_ctrl)";
         }
@@ -356,10 +434,12 @@ void *safety_watchdog_thread(void *arg) {
             g_state.safety_lockout   = true;
             g_state.anomaly_reason   = ANOMALY_WATCHDOG_STALL;
             g_wd_fail_closed_events++;
+        } else if (!g_state.anomaly_detected) {
+            modulate_zone_valves_locked();
         }
 
         clock_gettime(CLOCK_MONOTONIC, &wd_end);
-        pthread_mutex_unlock(&g_state_mutex);
+        member2_unlock_state();
 
         double block_ms = timespec_diff_ms(&wd_start, &wd_lock_ts);
         double exec_ms  = timespec_diff_ms(&wd_lock_ts, &wd_end);
@@ -395,7 +475,7 @@ void member2_print_wcet_report(void) {
 
     printf("\n=====================================================================\n");
     printf(" Member 2 (Actuator & Watchdog) WCET & Timing Verification Summary\n");
-    printf(" Mode: %s\n", g_fixed_mode ? "QNX FIXED (PTHREAD_PRIO_INHERIT)" : "BASELINE (PTHREAD_PRIO_NONE)");
+    printf(" Mode: %s\n", g_fixed_mode ? "QNX FIXED (PTHREAD_PRIO_INHERIT Mutex)" : "BASELINE (Binary Semaphore - No Priority Inheritance)");
     printf("=====================================================================\n");
     printf(" [tau_1 actuator_ctrl | SCHED_FIFO Prio=%d | D1=%.1f ms | Budget C1=%.1f ms]\n",
            PRIO_ACTUATOR_CTRL, DEADLINE_ACTUATOR_MS, WCET_BUDGET_ACTUATOR_MS);
