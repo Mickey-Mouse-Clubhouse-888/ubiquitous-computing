@@ -18,9 +18,11 @@ LD = $(CC)
 
 #User defined include/preprocessor flags and libraries
 
+INCLUDES += -I../common
 #INCLUDES += -I/path/to/my/lib/include
 #INCLUDES += -I../mylib/public
 
+LIBS += -L../actuator_ctrl/build/$(CONFIG_NAME) -lmember2
 #LIBS += -L/path/to/my/lib/$(PLATFORM)/usr/lib -lmylib
 #LIBS += -L../mylib/$(OUTPUT_DIR) -lmylib
 
@@ -56,14 +58,18 @@ $(OUTPUT_DIR)/%.o: %.c
 	$(CC) -c $(DEPS) -o $@ $(INCLUDES) $(CCFLAGS_all) $(CCFLAGS) $<
 
 #Linking rule
-$(TARGET):$(OBJS)
+$(TARGET):$(OBJS) ../actuator_ctrl/build/$(CONFIG_NAME)/libmember2.a
 	$(LD) -o $(TARGET) $(LDFLAGS_all) $(LDFLAGS) $(OBJS) $(LIBS_all) $(LIBS)
+
+../actuator_ctrl/build/$(CONFIG_NAME)/libmember2.a:
+	$(MAKE) -C ../actuator_ctrl PLATFORM=$(PLATFORM) BUILD_PROFILE=$(BUILD_PROFILE) all
 
 #Rules section for default compilation and linking
 all: $(TARGET)
 
 clean:
 	rm -fr $(OUTPUT_DIR)
+	$(MAKE) -C ../actuator_ctrl PLATFORM=$(PLATFORM) BUILD_PROFILE=$(BUILD_PROFILE) clean
 
 rebuild: clean all
 
