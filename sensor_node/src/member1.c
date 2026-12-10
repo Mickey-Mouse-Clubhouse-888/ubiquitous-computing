@@ -9,6 +9,7 @@
  */
 
 #include "edge_control.h"
+#include "shared_ipc.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,34 +25,6 @@
 #include <sys/neutrino.h>
 #include <sys/dispatch.h>
 #include <sys/netmgr.h>
-
-#define BROKER_ATTACH_NAME  "smart_irrigation_broker"
-#define SESSION_TOKEN_VALID 0xA55A1234U
-
-typedef struct {
-    struct _pulse pulse;
-    uint32_t session_token;
-    uint32_t seq_id;
-    double moisture;
-    double temp;
-    double humidity;
-    bool pump_state;
-    uint32_t crc32;
-} broker_msg_t;
-
-/* Simple CRC-32 checksum over message payload */
-static uint32_t compute_crc32(const broker_msg_t *msg) {
-    const uint8_t *data = (const uint8_t *)&msg->session_token;
-    size_t len = offsetof(broker_msg_t, crc32) - offsetof(broker_msg_t, session_token);
-    uint32_t crc = 0xFFFFFFFFU;
-    for (size_t i = 0; i < len; i++) {
-        crc ^= data[i];
-        for (int j = 0; j < 8; j++) {
-            crc = (crc >> 1) ^ (0xEDB88320U & -(crc & 1U));
-        }
-    }
-    return ~crc;
-}
 
 static long g_num_med_workers = 1;
 
@@ -138,23 +111,34 @@ static void *sensor_sampler_thread(void *arg) {
 
         double cur_m = g_state.soil_moisture;
         double cur_t = g_state.temperature;
-        double cur_h = g_state.humidity;
-        bool   cur_p = g_state.pump_active;
         member2_unlock_state();
 
-        /* Forward telemetry to Member 3 IPC Security Broker if running */
+        /* Forward authenticated telemetry to Member 3 IPC Security Broker (shared_ipc.h) */
         if (broker_coid != -1) {
             broker_msg_t msg;
+            broker_reply_t reply;
             memset(&msg, 0, sizeof(msg));
-            msg.session_token = SESSION_TOKEN_VALID;
-            msg.seq_id        = seq;
-            msg.moisture      = cur_m;
-            msg.temp          = cur_t;
-            msg.humidity      = cur_h;
-            msg.pump_state    = cur_p;
-            msg.crc32         = compute_crc32(&msg);
-            int reply_status  = 0;
-            MsgSend(broker_coid, &msg, sizeof(msg), &reply_status, sizeof(reply_status));
+            memset(&reply, 0, sizeof(reply));
+
+            msg.type                    = MSG_TYPE_TELEMETRY;
+            msg.subtype                 = 0;
+            msg.sender_id               = 1; /* Process 1: sensor_node */
+            strncpy(msg.auth_token, VALID_AUTH_TOKEN, TOKEN_LEN - 1);
+            msg.auth_token[TOKEN_LEN - 1] = '\0';
+
+            msg.payload.sensor_id       = 1;
+            msg.payload.primary_value   = (float)cur_m;
+            msg.payload.secondary_value = (float)cur_t;
+            msg.payload.anomaly_flag    = (reason != ANOMALY_NONE) ? 1U : 0U;
+            msg.payload.timestamp_ns    = (uint64_t)now_ts.tv_sec * 1000000000ULL +
+                                          (uint64_t)now_ts.tv_nsec;
+            msg.checksum                = compute_telemetry_checksum(msg.sender_id, &msg.payload);
+
+            MsgSend(broker_coid, &msg, sizeof(msg), &reply, sizeof(reply));
+
+            if (reason != ANOMALY_NONE) {
+                MsgSendPulse(broker_coid, PRIO_SENSOR_SAMPLER, PULSE_SENSOR_ANOMALY, (int)seq);
+            }
         }
     }
 
