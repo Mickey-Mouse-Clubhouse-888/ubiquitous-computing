@@ -31,6 +31,38 @@
 #define WCET_BUDGET_ACTUATOR_MS  1.5 /* C1: Planned WCET budget for tau_1 */
 #define PERIOD_WATCHDOG_MS      20.0 /* T2 / D2: Watchdog liveness check period */
 #define WCET_BUDGET_WATCHDOG_MS  1.0 /* C2: Planned WCET budget for tau_2 */
+#define PERIOD_SENSOR_SAMPLER_MS 20.0 /* T3 / D3: Periodic POSIX timer sampling (FR-1) */
+#define WCET_BUDGET_SENSOR_MS    3.0 /* C3: Planned WCET budget for tau_3 */
+#define PERIOD_CONTEXT_FILTER_MS 40.0 /* T5 stress period (aligned with 80ms anomalies; nominal 100ms) */
+#define WCET_BUDGET_FILTER_MS   12.0 /* C5: Planned WCET budget for tau_5 */
+
+/* =========================================================================
+ * Circular Ring Buffer & Moving-Average Noise Filter (Member 1 - Sec 1.2)
+ * ========================================================================= */
+#define RING_BUF_CAPACITY        8   /* Circular ring buffer slots */
+#define FILTER_WINDOW_SIZE       4   /* Moving-average window length */
+#define EMI_SPIKE_DELTA_MOIST   18.0 /* Single-sample moisture jump (%) indicating EMI burst */
+#define EMI_SPIKE_DELTA_TEMP    10.0 /* Single-sample temp jump (deg C) indicating EMI burst */
+
+typedef struct {
+    double   soil_moisture;     /* Raw S1 reading (%) */
+    double   temperature;       /* Raw S2 air temperature (deg C) */
+    double   humidity;          /* Raw S2 relative humidity (%) */
+    double   tank_level;        /* Raw S3 reservoir level (%) */
+    double   flow_rate_lpm;     /* Raw S3 pipe flow rate (L/min) */
+    uint32_t seq;               /* Monotonic sample sequence */
+    bool     emi_noise_flagged; /* True if isolated EMI burst detected & rejected */
+} sensor_sample_t;
+
+typedef struct {
+    sensor_sample_t entries[RING_BUF_CAPACITY];
+    size_t          head;               /* Next write index (producer: tau_3) */
+    size_t          count;              /* Valid entries currently in buffer */
+    uint32_t        total_produced;     /* Total samples pushed */
+    uint32_t        total_overwrites;   /* Circular wrap overwrites */
+    uint32_t        emi_bursts_injected;/* Simulated EMI bursts injected */
+    uint32_t        emi_bursts_rejected;/* EMI bursts rejected by moving-average filter */
+} sensor_ring_buf_t;
 
 /* =========================================================================
  * Adapted Smart Irrigation Thresholds (Proposal Section 1.2 & 1.3)
@@ -53,12 +85,13 @@ typedef enum {
 
 /* Shared Process 1 State Table (protected by g_state_mutex) */
 typedef struct {
-    /* Sensor Readings (Member 1: S1, S2, S3) */
-    double   soil_moisture;     /* S1: Volumetric water content (0-100%) */
-    double   temperature;       /* S2: Ambient air temperature (deg C) */
-    double   humidity;          /* S2: Relative humidity (0-100%) */
-    double   tank_level;        /* S3: Reservoir water level (0-100%) */
-    double   flow_rate_lpm;     /* S3: Pipe flow rate (L/min) */
+    /* Sensor Readings (Member 1: S1, S2, S3 - filtered by circular ring buffer) */
+    double   soil_moisture;        /* S1: Filtered volumetric water content (0-100%) */
+    double   temperature;          /* S2: Filtered ambient air temperature (deg C) */
+    double   humidity;             /* S2: Filtered relative humidity (0-100%) */
+    double   tank_level;           /* S3: Filtered reservoir water level (0-100%) */
+    double   flow_rate_lpm;        /* S3: Filtered pipe flow rate (L/min) */
+    double   predicted_demand_pct; /* tau_5: Regression-predicted crop irrigation demand (%) */
     uint32_t sample_seq;
     uint32_t sensor_heartbeat;
 
@@ -98,8 +131,9 @@ extern sem_t              g_med_trigger_sem;
 extern volatile bool      g_running;
 extern bool               g_fixed_mode;
 
-#define PULSE_CODE_ANOMALY  (_PULSE_CODE_MINAVAIL + 1)
-#define PULSE_CODE_SHUTDOWN (_PULSE_CODE_MINAVAIL + 2)
+#define PULSE_CODE_ANOMALY    (_PULSE_CODE_MINAVAIL + 1)
+#define PULSE_CODE_SHUTDOWN   (_PULSE_CODE_MINAVAIL + 2)
+#define PULSE_CODE_TIMER_TICK (_PULSE_CODE_MINAVAIL + 3)
 
 /* Timing & CPU affinity helpers */
 double timespec_diff_ms(const struct timespec *start, const struct timespec *end);
