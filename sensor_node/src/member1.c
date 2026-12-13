@@ -180,7 +180,7 @@ static bool ring_buf_moving_avg_locked(double *avg_moist,
     for (size_t i = 0; i < window; i++) {
         size_t idx = (g_sensor_ring.head + RING_BUF_CAPACITY - 1 - i) % RING_BUF_CAPACITY;
         const sensor_sample_t *e = &g_sensor_ring.entries[idx];
-        if (reject_emi_flagged && e->emi_noise_flagged) {
+        if (reject_emi_flagged && (e->emi_noise_flagged || e->anomaly_flagged)) {
             continue;
         }
         sum_m  += e->soil_moisture;
@@ -358,6 +358,7 @@ static void *sensor_sampler_thread(void *arg) {
         sample.flow_rate_lpm     = raw_flow;
         sample.seq               = seq;
         sample.emi_noise_flagged = false;
+        sample.anomaly_flagged   = (reason != ANOMALY_NONE);
 
         if (emi_injected) {
             g_sensor_ring.emi_bursts_injected++;

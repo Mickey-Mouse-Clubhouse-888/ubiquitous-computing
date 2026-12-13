@@ -52,6 +52,7 @@ typedef struct {
     double   flow_rate_lpm;     /* Raw S3 pipe flow rate (L/min) */
     uint32_t seq;               /* Monotonic sample sequence */
     bool     emi_noise_flagged; /* True if isolated EMI burst detected & rejected */
+    bool     anomaly_flagged;   /* True if corroborated physical emergency (excluded from baseline avg) */
 } sensor_sample_t;
 
 typedef struct {
