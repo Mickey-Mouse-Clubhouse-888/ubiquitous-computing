@@ -18,7 +18,7 @@ This project implements a **Software-in-the-Loop (SIL)** smart agriculture and p
 | **Process 1** | **Member 2 Leong Jun Qiang** (Hard Real-Time Actuator & Safety) | *(linked via `actuator_ctrl/build/.../libmember2.a`)* | Emergency pump/valve cutoff (`tau_1`, `SCHED_FIFO` Prio 28, `D1 = 10 ms`), safety watchdog (`tau_2`, `SCHED_FIFO` Prio 26, `D2 = 20 ms`), fail-closed lockout, and WCET/blocking timing verification. |
 | **Process 2** | **Member 3 Lian Kai Rong** (IPC & Security Gateway Broker) | `build/x86_64-debug/ipc_security_broker` | Registers `/dev/name/local/ubicomp_broker`, validates authentication tokens (`UBICOMP_2026_KEY`) and 32-bit checksums, blocks tampered packets, routes valid telemetry, and handles `_PULSE_CODE_DISCONNECT`. |
 | **Process 3** | **Member 4 Tiong Tiew Cheng** (Telemetry, GenAI & Fault Injection) | `build/x86_64-debug/telemetry_genai_client` | Fetches validated telemetry (`tau_6`, 500 ms), streams JSON over UDP (`10.0.2.2:5555`), and runs NFR-3 tamper tests, Priority-20 CPU stress, and AB-BA vs. `A -> B` deadlock tests. |
-| **Host Bridge** | **Member 4** (Host Dashboard & GenAI Advisor) | `host_bridge/genai_dashboard.py` | Receives live UDP JSON packets from QNX on port `5555`, prints SDG 2 & SDG 6 precision-irrigation advisories, and logs snapshots to `host_bridge/telemetry_log.jsonl`. |
+| **Host Bridge** | **Member 4 Tiong Tiew Cheng** (Host Dashboard & GenAI Advisor) | `host_bridge/genai_dashboard.py` | Receives live UDP JSON packets from QNX on port `5555`, prints SDG 2 & SDG 6 precision-irrigation advisories, and logs snapshots to `host_bridge/telemetry_log.jsonl`. |
 
 ---
 
